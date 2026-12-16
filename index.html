@@ -476,7 +476,6 @@ let actionInProgress = false;
 let sessionPromise = null;
 let sessionUserId = null;
 
-/* ---------- Helpers ---------- */
 function showStatus(id, message, type = "info") {
   const el = document.getElementById(id);
   el.className = "status " + type;
@@ -520,7 +519,6 @@ function validPrice(price) {
   return Number.isFinite(price) && price > 0 && Number.isSafeInteger(Math.round(price * 100));
 }
 
-/* ---------- Modal prompt / confirm replacement ---------- */
 function openStudioModal({
   title,
   message,
@@ -597,7 +595,6 @@ function openStudioModal({
   });
 }
 
-/* ---------- Auth ---------- */
 async function verifyAdmin() {
   const { data, error } = await supabaseClient.rpc("is_485_admin");
   if (error) throw new Error("Administrator verification failed: " + error.message);
@@ -607,14 +604,14 @@ async function verifyAdmin() {
 
 async function showDashboard(user) {
   if (!user) return;
-  if (sessionUserId === user.id && adminVerified) return;
+  if (sessionUserId === user.id && adminVerified && currentUser) return;
   if (sessionPromise && sessionUserId === user.id) return sessionPromise;
   sessionUserId = user.id;
 
   sessionPromise = (async () => {
-    currentUser = user;
     try {
       await verifyAdmin();
+      currentUser = user;
       document.getElementById("loginSection").style.display = "none";
       document.getElementById("app").style.display = "block";
       document.getElementById("adminEmail").textContent = user.email || "";
@@ -682,7 +679,6 @@ async function refreshAllStudioData() {
 document.getElementById("refreshAllBtn").addEventListener("click", refreshAllStudioData);
 document.getElementById("refreshProducts").addEventListener("click", loadProducts);
 
-/* ---------- Analytics & commission rate (platform_settings id = 1) ---------- */
 async function loadAnalytics() {
   const [vendorsRes, ordersRes, txRes, commRes, settingsRes, payoutRes] = await Promise.all([
     supabaseClient.from("vendor_profiles").select("id", { count: "exact", head: true }).eq("is_active", true),
@@ -730,7 +726,6 @@ document.getElementById("saveCommissionBtn").addEventListener("click", async () 
   await loadAnalytics();
 });
 
-/* ---------- Categories & form switching ---------- */
 async function loadCategories() {
   const { data, error } = await supabaseClient.from("product_categories").select("id,name,slug").order("name");
   if (error) throw new Error("Could not load product categories: " + error.message);
@@ -757,7 +752,6 @@ document.querySelectorAll('input[name="productMode"]').forEach(input => {
   });
 });
 
-/* ---------- Licence controls ---------- */
 const licenceControls = [
   { type: "mp3_lease", checkbox: "checkMp3", fields: "fieldsMp3", price: "priceMp3", file: "fileMp3", role: "mp3" },
   { type: "wav_lease", checkbox: "checkWav", fields: "fieldsWav", price: "priceWav", file: "fileWav", role: "wav" },
@@ -787,7 +781,6 @@ function resetLicenceControls() {
   });
 }
 
-/* ---------- Storage helpers (all files private) ---------- */
 async function uploadPrivateFile(bucket, path, file) {
   if (!file) return null;
   if (!currentUser || !adminVerified) throw new Error("Administrator authentication is required.");
@@ -862,7 +855,6 @@ async function loadCoverInto(container, path) {
   }
 }
 
-/* ---------- Digital product upload ---------- */
 document.getElementById("digitalForm").addEventListener("submit", async event => {
   event.preventDefault();
   clearStatus("uploadStatus");
@@ -925,7 +917,6 @@ document.getElementById("digitalForm").addEventListener("submit", async event =>
   }
 });
 
-/* ---------- Beat upload ---------- */
 document.getElementById("beatForm").addEventListener("submit", async event => {
   event.preventDefault();
   clearStatus("uploadStatus");
@@ -1059,7 +1050,6 @@ document.getElementById("beatForm").addEventListener("submit", async event => {
   }
 });
 
-/* ---------- Product moderation ---------- */
 async function loadProducts() {
   const list = document.getElementById("productList");
   list.innerHTML = '<div class="empty-state">Loading products...</div>';
@@ -1212,7 +1202,7 @@ async function toggleReview(productId, card, button) {
   if (!product) return;
 
   try {
-    let html = '<div class="review-cover" id="reviewCover"></div><div class="detail-grid">';
+    let html = '<div class="review-cover" data-role="review-cover"></div><div class="detail-grid">';
     html += detailItem("Description", product.description || "No description");
     html += detailItem("Product type", product.product_type || "Unknown");
     html += detailItem("Status", product.status || "Unknown");
@@ -1248,11 +1238,11 @@ async function toggleReview(productId, card, button) {
         : '<div class="review-warning">Approval blocked: ' + escapeHTML(check.reason) + '</div>';
     }
 
-    html += '<div class="product-actions" id="reviewActions"></div>';
+    html += '<div class="product-actions" data-role="review-actions"></div>';
     panel.innerHTML = html;
-    loadCoverInto(panel.querySelector("#reviewCover"), product.cover_image_path);
+    loadCoverInto(panel.querySelector('[data-role="review-cover"]'), product.cover_image_path);
 
-    const actions = panel.querySelector("#reviewActions");
+    const actions = panel.querySelector('[data-role="review-actions"]');
 
     if (product.status === "pending") {
       const approve = document.createElement("button");
@@ -1354,7 +1344,6 @@ async function changeProductStatus(product, newStatus, button, rejectionReason) 
   }
 }
 
-/* ---------- Permanent deletion ---------- */
 async function deleteProduct(product, button) {
   if (!adminVerified || !currentUser || actionInProgress) return;
 
@@ -1437,7 +1426,6 @@ async function deleteProduct(product, button) {
   }
 }
 
-/* ---------- Vendor applications ---------- */
 async function loadVendorApplications() {
   const box = document.getElementById("vendorApplicationsList");
   const { data, error } = await supabaseClient
@@ -1455,6 +1443,7 @@ async function loadVendorApplications() {
         Genres: ${escapeHTML(app.genres || "N/A")}<br>
         Bio: ${escapeHTML(app.bio || "N/A")}<br>
         Payout: ${escapeHTML(app.payout_bank_name || "N/A")} · ${escapeHTML(app.payout_account_number || "N/A")} · ${escapeHTML(app.payout_account_name || "N/A")}
+        ${app.review_notes ? `<br>Notes: ${escapeHTML(app.review_notes)}` : ""}
       </div>
       ${app.status === "pending" ? `
         <div class="product-actions">
@@ -1547,7 +1536,6 @@ async function reviewVendorApplication(app, decision, button) {
   }
 }
 
-/* ---------- Withdrawal requests ---------- */
 async function loadPayoutRequests() {
   const box = document.getElementById("payoutRequestsList");
   const { data, error } = await supabaseClient

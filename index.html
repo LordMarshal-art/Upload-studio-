@@ -130,6 +130,22 @@ footer{text-align:center;padding:28px 15px;color:#77736b;font-size:11px;line-hei
 .rate-box input{padding:8px}
 .tx-line{font-size:12px;color:var(--muted);padding:6px 0;border-bottom:1px solid #1d1d1d;overflow-wrap:anywhere}
 hr{border:0;border-top:1px solid var(--line);margin:25px 0}
+
+/* Custom modal */
+.modal-backdrop{
+  position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;
+  align-items:center;justify-content:center;padding:18px;z-index:1000
+}
+.modal-backdrop.open{display:flex}
+.modal-card{
+  width:min(480px,100%);background:linear-gradient(145deg,#181818,#101010);
+  border:1px solid #524229;border-radius:12px;padding:22px;box-shadow:var(--shadow)
+}
+.modal-title{margin:0 0 8px;font-size:18px;color:var(--gold-light)}
+.modal-body{margin:0 0 14px;font-size:13px;line-height:1.65;color:#ddd7cb;white-space:pre-wrap}
+.modal-error{color:var(--red);font-size:12px;margin-top:8px;min-height:16px}
+.modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px;flex-wrap:wrap}
+
 @media(max-width:850px){.dashboard-stats{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:650px){
   .grid,.detail-grid,.stats-row{grid-template-columns:1fr}
@@ -155,6 +171,22 @@ hr{border:0;border-top:1px solid var(--line);margin:25px 0}
   <div class="brand">485 <span>UPLOAD STUDIO</span></div>
   <div class="header-label">Administrator Portal</div>
 </header>
+
+<div id="studioModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal-card">
+    <h3 id="modalTitle" class="modal-title">Confirm Action</h3>
+    <p id="modalMessage" class="modal-body"></p>
+    <div id="modalInputWrap" class="hidden">
+      <label id="modalInputLabel" for="modalInput"></label>
+      <input id="modalInput" type="text">
+    </div>
+    <div id="modalError" class="modal-error"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" id="modalCancelBtn">Cancel</button>
+      <button type="button" class="btn btn-primary" id="modalConfirmBtn">Confirm</button>
+    </div>
+  </div>
+</div>
 
 <main class="container">
 
@@ -488,6 +520,83 @@ function validPrice(price) {
   return Number.isFinite(price) && price > 0 && Number.isSafeInteger(Math.round(price * 100));
 }
 
+/* ---------- Modal prompt / confirm replacement ---------- */
+function openStudioModal({
+  title,
+  message,
+  confirmLabel = "Confirm",
+  confirmClass = "btn-primary",
+  inputLabel = "",
+  placeholder = "",
+  required = false,
+  exactMatch = ""
+}) {
+  return new Promise(resolve => {
+    const backdrop = document.getElementById("studioModal");
+    const titleEl = document.getElementById("modalTitle");
+    const msgEl = document.getElementById("modalMessage");
+    const inputWrap = document.getElementById("modalInputWrap");
+    const inputLabelEl = document.getElementById("modalInputLabel");
+    const inputEl = document.getElementById("modalInput");
+    const errEl = document.getElementById("modalError");
+    const cancelBtn = document.getElementById("modalCancelBtn");
+    const confirmBtn = document.getElementById("modalConfirmBtn");
+
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    errEl.textContent = "";
+
+    const hasInput = Boolean(inputLabel);
+    inputWrap.classList.toggle("hidden", !hasInput);
+    inputLabelEl.textContent = inputLabel;
+    inputEl.value = "";
+    inputEl.placeholder = placeholder;
+
+    confirmBtn.className = "btn " + confirmClass;
+    confirmBtn.textContent = confirmLabel;
+
+    backdrop.classList.add("open");
+    if (hasInput) setTimeout(() => inputEl.focus(), 10);
+
+    function cleanup(result) {
+      backdrop.classList.remove("open");
+      cancelBtn.removeEventListener("click", onCancel);
+      confirmBtn.removeEventListener("click", onConfirm);
+      inputEl.removeEventListener("keydown", onKeyDown);
+      backdrop.removeEventListener("click", onBackdrop);
+      resolve(result);
+    }
+
+    function onCancel() { cleanup(null); }
+    function onBackdrop(e) { if (e.target === backdrop) cleanup(null); }
+    function onKeyDown(e) {
+      if (e.key === "Escape") cleanup(null);
+      if (e.key === "Enter") {
+        e.preventDefault();
+        onConfirm();
+      }
+    }
+    function onConfirm() {
+      if (!hasInput) return cleanup(true);
+      const val = inputEl.value.trim();
+      if (required && !val) {
+        errEl.textContent = "This field is required.";
+        return;
+      }
+      if (exactMatch && val.toUpperCase() !== exactMatch.toUpperCase()) {
+        errEl.textContent = `Please type ${exactMatch} to confirm.`;
+        return;
+      }
+      cleanup(val || "");
+    }
+
+    cancelBtn.addEventListener("click", onCancel);
+    confirmBtn.addEventListener("click", onConfirm);
+    inputEl.addEventListener("keydown", onKeyDown);
+    backdrop.addEventListener("click", onBackdrop);
+  });
+}
+
 /* ---------- Auth ---------- */
 async function verifyAdmin() {
   const { data, error } = await supabaseClient.rpc("is_485_admin");
@@ -816,7 +925,7 @@ document.getElementById("digitalForm").addEventListener("submit", async event =>
   }
 });
 
-/* ---------- Beat upload (single insert with final status) ---------- */
+/* ---------- Beat upload ---------- */
 document.getElementById("beatForm").addEventListener("submit", async event => {
   event.preventDefault();
   clearStatus("uploadStatus");
@@ -1056,7 +1165,6 @@ function expectedFileRole(type) {
   return ({ mp3_lease: "mp3", wav_lease: "wav", trackout_lease: "trackouts", exclusive: "wav" })[type] || null;
 }
 
-/* Advisory check in the browser. Final status rules are enforced by the database. */
 async function inspectProductForApproval(product) {
   if (product.product_type !== "beat") {
     if (!product.download_file_path) return { ok: false, reason: "The private download path is missing." };
@@ -1157,9 +1265,17 @@ async function toggleReview(productId, card, button) {
       const rejectBtn = document.createElement("button");
       rejectBtn.className = "btn btn-danger";
       rejectBtn.textContent = "Reject Submission";
-      rejectBtn.addEventListener("click", () => {
-        const reason = (prompt(`Enter the rejection reason for "${product.title}":`) || "").trim();
-        if (!reason) return alert("A rejection reason is required.");
+      rejectBtn.addEventListener("click", async () => {
+        const reason = await openStudioModal({
+          title: "Reject Submission",
+          message: `Enter the rejection reason for "${product.title || "this product"}":`,
+          confirmLabel: "Reject Product",
+          confirmClass: "btn-danger",
+          inputLabel: "Rejection reason *",
+          placeholder: "e.g. Audio clipping, incomplete stems, or incorrect metadata",
+          required: true
+        });
+        if (!reason) return;
         changeProductStatus(product, "rejected", rejectBtn, reason);
       });
       actions.appendChild(rejectBtn);
@@ -1241,9 +1357,18 @@ async function changeProductStatus(product, newStatus, button, rejectionReason) 
 /* ---------- Permanent deletion ---------- */
 async function deleteProduct(product, button) {
   if (!adminVerified || !currentUser || actionInProgress) return;
-  if (!confirm(`PERMANENT DELETION\n\nDelete "${product.title}" and its licences and files?\nThis cannot be undone.`)) return;
-  const typed = prompt(`Type DELETE to confirm deletion of "${product.title}":`);
-  if ((typed || "").trim().toUpperCase() !== "DELETE") return alert("Deletion cancelled.");
+
+  const confirmed = await openStudioModal({
+    title: "Permanent Deletion",
+    message: `Delete "${product.title || "this product"}" along with its licences and stored files?\nThis cannot be undone.\n\nType DELETE below to confirm.`,
+    confirmLabel: "Delete Permanently",
+    confirmClass: "btn-danger",
+    inputLabel: "Type DELETE to confirm",
+    placeholder: "DELETE",
+    required: true,
+    exactMatch: "DELETE"
+  });
+  if (!confirmed) return;
 
   actionInProgress = true;
   const originalText = button.textContent;
@@ -1278,6 +1403,9 @@ async function deleteProduct(product, button) {
     if (oErr) throw oErr;
     if ((orderCount || 0) > 0) throw new Error("This product appears in past orders and cannot be deleted. Withdraw it by returning it to draft instead.");
 
+    const { error: histDelErr } = await supabaseClient.from("product_moderation_history").delete().eq("product_id", product.id);
+    if (histDelErr) console.warn("Could not clear moderation history before delete:", histDelErr.message);
+
     if (licenceIds.length) {
       const { error: e1 } = await supabaseClient.from("product_license_files").delete().in("license_id", licenceIds);
       if (e1) throw e1;
@@ -1291,7 +1419,7 @@ async function deleteProduct(product, button) {
 
     const { data: deleted, error: delErr } = await supabaseClient.from("products").delete().eq("id", product.id).select("id").maybeSingle();
     if (delErr) throw delErr;
-    if (!deleted) throw new Error("The product was not deleted. Check your permissions.");
+    if (!deleted) throw new Error("The product was not deleted. Check your permissions or foreign keys.");
 
     const downloads = [current.download_file_path, ...licenceFilePaths].filter(Boolean);
     const previews = [current.cover_image_path, current.preview_audio_path].filter(Boolean);
@@ -1340,65 +1468,83 @@ async function loadVendorApplications() {
     btn.addEventListener("click", () => {
       const row = btn.closest("[data-app-id]");
       const app = data.find(a => a.id === row.dataset.appId);
-      reviewVendorApplication(app, btn.dataset.decision);
+      reviewVendorApplication(app, btn.dataset.decision, btn);
     });
   });
 }
 
-async function reviewVendorApplication(app, decision) {
-  if (!app || !currentUser) return;
+async function reviewVendorApplication(app, decision, button) {
+  if (!app || !currentUser || actionInProgress) return;
   let notes = "Approved by administrator";
   if (decision === "rejected") {
-    notes = (prompt("Reason for rejecting this application:") || "").trim();
-    if (!notes) return alert("A reason is required to reject an application.");
+    notes = await openStudioModal({
+      title: "Reject Vendor Application",
+      message: `Enter the reason for rejecting ${app.stage_name || "this vendor"}:`,
+      confirmLabel: "Reject Application",
+      confirmClass: "btn-danger",
+      inputLabel: "Rejection reason *",
+      placeholder: "Reason for rejection",
+      required: true
+    });
+    if (!notes) return;
   }
 
-  const now = new Date().toISOString();
-  const { data: updated, error } = await supabaseClient
-    .from("vendor_applications")
-    .update({ status: decision, review_notes: notes, reviewed_by: currentUser.id, reviewed_at: now })
-    .eq("id", app.id)
-    .eq("status", "pending")
-    .select("id")
-    .maybeSingle();
-  if (error) return alert(error.message);
-  if (!updated) return alert("This application has already been reviewed.");
+  actionInProgress = true;
+  if (button) button.disabled = true;
 
-  if (decision === "approved") {
-    const { data: vp, error: vpErr } = await supabaseClient.from("vendor_profiles")
-      .upsert({
-        user_id: app.user_id,
-        stage_name: app.stage_name,
-        bio: app.bio,
-        genres: app.genres,
-        is_active: true,
-        approved_by: currentUser.id,
-        updated_at: now
-      }, { onConflict: "user_id" })
+  try {
+    const now = new Date().toISOString();
+    const { data: updated, error } = await supabaseClient
+      .from("vendor_applications")
+      .update({ status: decision, review_notes: notes, reviewed_by: currentUser.id, reviewed_at: now })
+      .eq("id", app.id)
+      .eq("status", "pending")
       .select("id")
-      .single();
-    if (vpErr) return alert("Application approved but the vendor profile could not be created: " + vpErr.message);
+      .maybeSingle();
+    if (error) throw error;
+    if (!updated) throw new Error("This application has already been reviewed.");
 
-    const { error: balErr } = await supabaseClient.from("vendor_balances")
-      .upsert({ vendor_id: vp.id }, { onConflict: "vendor_id", ignoreDuplicates: true });
-    if (balErr) console.warn("Balance row not created:", balErr.message);
+    if (decision === "approved") {
+      const { data: vp, error: vpErr } = await supabaseClient.from("vendor_profiles")
+        .upsert({
+          user_id: app.user_id,
+          stage_name: app.stage_name,
+          bio: app.bio,
+          genres: app.genres,
+          is_active: true,
+          approved_by: currentUser.id,
+          updated_at: now
+        }, { onConflict: "user_id" })
+        .select("id")
+        .single();
+      if (vpErr) throw new Error("Application approved but the vendor profile could not be created: " + vpErr.message);
 
-    const { error: payErr } = await supabaseClient.from("vendor_payout_details")
-      .upsert({
-        vendor_id: vp.id,
-        method: "bank_transfer",
-        details: {
-          bank_name: app.payout_bank_name,
-          account_number: app.payout_account_number,
-          account_name: app.payout_account_name
-        },
-        updated_at: now
-      }, { onConflict: "vendor_id" });
-    if (payErr) console.warn("Payout details not saved:", payErr.message);
+      const { error: balErr } = await supabaseClient.from("vendor_balances")
+        .upsert({ vendor_id: vp.id }, { onConflict: "vendor_id", ignoreDuplicates: true });
+      if (balErr) console.warn("Balance row not created:", balErr.message);
+
+      const { error: payErr } = await supabaseClient.from("vendor_payout_details")
+        .upsert({
+          vendor_id: vp.id,
+          method: "bank_transfer",
+          details: {
+            bank_name: app.payout_bank_name,
+            account_number: app.payout_account_number,
+            account_name: app.payout_account_name
+          },
+          updated_at: now
+        }, { onConflict: "vendor_id" });
+      if (payErr) console.warn("Payout details not saved:", payErr.message);
+    }
+
+    showStatus("uploadStatus", `Vendor application ${decision}.`, "success");
+    await Promise.all([loadVendorApplications(), loadAnalytics()]);
+  } catch (err) {
+    showStatus("uploadStatus", "Vendor review failed:\n\n" + err.message, "error");
+    if (button) button.disabled = false;
+  } finally {
+    actionInProgress = false;
   }
-
-  showStatus("uploadStatus", `Vendor application ${decision}.`, "success");
-  await Promise.all([loadVendorApplications(), loadAnalytics()]);
 }
 
 /* ---------- Withdrawal requests ---------- */
@@ -1435,11 +1581,26 @@ async function loadPayoutRequests() {
 async function processPayout(payoutId, decision, button) {
   if (!adminVerified || !currentUser || actionInProgress) return;
   let note = null;
+
   if (decision === "rejected") {
-    note = (prompt("Reason for rejecting this withdrawal:") || "").trim();
-    if (!note) return alert("A reason is required.");
-  } else if (!confirm("Confirm you have sent this payout manually. The amount will be deducted from the vendor's available balance.")) {
-    return;
+    note = await openStudioModal({
+      title: "Reject Withdrawal",
+      message: "Enter the reason for rejecting this withdrawal request:",
+      confirmLabel: "Reject Withdrawal",
+      confirmClass: "btn-danger",
+      inputLabel: "Rejection reason *",
+      placeholder: "Reason for rejection",
+      required: true
+    });
+    if (!note) return;
+  } else {
+    const ok = await openStudioModal({
+      title: "Confirm Payout Sent",
+      message: "Confirm you have sent this payout manually. The amount will be deducted from the vendor's available balance.",
+      confirmLabel: "Mark as Paid",
+      confirmClass: "btn-success"
+    });
+    if (!ok) return;
   }
 
   actionInProgress = true;

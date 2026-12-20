@@ -12,8 +12,20 @@ const apiBase = baseUrl.toString().replace(/\/+$/, "");
 const artworkBucket = "485-artwork";
 const previewBucket = "485-previews";
 const coversToMove = [
-  { id: "2a8d2e02-75ad-4dc0-a0a7-495af1841dda", title: "333", destination: "covers/333.jpg" },
-  { id: "43435ee6-d599-4b7a-a73a-1e1483f7e534", title: "ice", destination: "covers/ice.jpg" }
+  {
+    id: "2a8d2e02-75ad-4dc0-a0a7-495af1841dda",
+    title: "333",
+    userId: "8b376bf4-a978-420f-92cd-20d76cc2d956",
+    legacyPath: "8b376bf4-a978-420f-92cd-20d76cc2d956/2a8d2e02-75ad-4dc0-a0a7-495af1841dda/cover/1797801858791-896dbe3d1ab5f0c05fbe8d4a9a61045b.jpg",
+    destination: "covers/333.jpg"
+  },
+  {
+    id: "43435ee6-d599-4b7a-a73a-1e1483f7e534",
+    title: "ice",
+    userId: "8b376bf4-a978-420f-92cd-20d76cc2d956",
+    legacyPath: "8b376bf4-a978-420f-92cd-20d76cc2d956/43435ee6-d599-4b7a-a73a-1e1483f7e534/cover/1797800791357-2311e128c181ace22e605043e1f63e5b.jpg",
+    destination: "covers/ice.jpg"
+  }
 ];
 const expectedApprovedTitles = ["333", "ice", "222", "killer", "Wind"];
 
@@ -37,10 +49,9 @@ async function ensureOk(response, operation) {
 }
 
 function normalizeSourcePath(path) {
-  if (typeof path !== "string" || !path.trim()) {
-    throw new Error("The existing product has no cover_image_path.");
-  }
+  if (typeof path !== "string" || !path.trim()) return null;
   let normalized = path.trim().replace(/^\/+/, "");
+  if (/^https?:\/\//i.test(normalized)) return null;
   const prefixes = [`${previewBucket}/`, `${artworkBucket}/`];
   let strippedPrefix = true;
   while (strippedPrefix) {
@@ -53,8 +64,7 @@ function normalizeSourcePath(path) {
       }
     }
   }
-  if (!normalized) throw new Error("The existing cover_image_path is empty after normalization.");
-  return normalized;
+  return normalized || null;
 }
 
 async function getProduct(id) {
@@ -68,19 +78,82 @@ async function getProduct(id) {
   return rows[0];
 }
 
-async function copyCover(product) {
-  const sourcePath = normalizeSourcePath(product.cover_image_path);
-  const downloadResponse = await fetch(objectUrl(previewBucket, sourcePath), {
-    headers: headers()
+async function listLegacySourcePaths(product) {
+  const prefix = `${product.userId}/${product.id}/cover`;
+  const response = await fetch(`${apiBase}/storage/v1/object/list/${encodeURIComponent(previewBucket)}`, {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify({
+      prefix,
+      limit: 100,
+      offset: 0,
+      sortBy: { column: "name", order: "desc" }
+    })
   });
-  await ensureOk(downloadResponse, `Downloading ${product.title} cover from ${previewBucket}/${sourcePath}`);
+  await ensureOk(response, `Listing legacy covers under ${previewBucket}/${prefix}`);
+  const objects = await response.json();
+  return objects
+    .filter(object => typeof object.name === "string" && /\.(?:jpe?g|png|webp)$/i.test(object.name))
+    .map(object => object.name.includes("/") ? object.name : `${prefix}/${object.name}`)
+    .filter(path => path.startsWith(`${prefix}/`));
+}
 
-  const image = Buffer.from(await downloadResponse.arrayBuffer());
-  const contentType = downloadResponse.headers.get("content-type") || "image/jpeg";
+async function tryDownloadSource(path, errors) {
+  try {
+    const response = await fetch(objectUrl(previewBucket, path), { headers: headers() });
+    if (!response.ok) {
+      errors.push(`${previewBucket}/${path}: HTTP ${response.status} ${await response.text()}`);
+      return null;
+    }
+
+    const image = Buffer.from(await response.arrayBuffer());
+    if (!image.length) {
+      errors.push(`${previewBucket}/${path}: empty response`);
+      return null;
+    }
+    return {
+      image,
+      contentType: response.headers.get("content-type") || "image/jpeg"
+    };
+  } catch (error) {
+    errors.push(`${previewBucket}/${path}: ${error.message}`);
+    return null;
+  }
+}
+
+async function resolveSourceCover(product) {
+  const candidatePaths = new Set();
+  const dbPath = normalizeSourcePath(product.cover_image_path);
+  if (dbPath && !dbPath.startsWith("covers/")) candidatePaths.add(dbPath);
+  const knownLegacyPath = normalizeSourcePath(product.legacyPath);
+  if (knownLegacyPath) candidatePaths.add(knownLegacyPath);
+
+  const errors = [];
+  for (const path of candidatePaths) {
+    const source = await tryDownloadSource(path, errors);
+    if (source) return source;
+  }
+
+  try {
+    const listedPaths = await listLegacySourcePaths(product);
+    for (const path of listedPaths) {
+      if (candidatePaths.has(path)) continue;
+      const source = await tryDownloadSource(path, errors);
+      if (source) return source;
+    }
+  } catch (error) {
+    errors.push(error.message);
+  }
+
+  throw new Error(`Could not find a source cover for ${product.title}. Attempts: ${errors.join("; ") || "no source objects found"}`);
+}
+
+async function copyCover(product) {
+  const source = await resolveSourceCover(product);
   const uploadResponse = await fetch(objectUrl(artworkBucket, product.destination), {
     method: "POST",
-    headers: headers({ "Content-Type": contentType, "x-upsert": "true" }),
-    body: image
+    headers: headers({ "Content-Type": source.contentType, "x-upsert": "true" }),
+    body: source.image
   });
   await ensureOk(uploadResponse, `Uploading ${artworkBucket}/${product.destination}`);
 

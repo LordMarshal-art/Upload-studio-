@@ -770,11 +770,11 @@ async function refreshAllStudioData() {
   failedCoverResolutions.clear();
   ordersAnalyticsPaused = false;
   await Promise.all([
-  loadProducts(),
-  loadAnalytics(),
-  loadVendorApplications(),
-  loadPayoutRequests(),
-  syncStudioGeneratorControls()
+    loadProducts(),
+    loadAnalytics(),
+    loadVendorApplications(),
+    loadPayoutRequests(),
+    syncStudioGeneratorControls()
   ]);
 }
 document.getElementById("refreshAllBtn").addEventListener("click", refreshAllStudioData);
@@ -783,10 +783,26 @@ document.getElementById("refreshProducts").addEventListener("click", () => {
   loadProducts();
 });
 
+async function loadPaidOrderAnalyticsRows() {
+  const pageSize = 500;
+  const paidOrders = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabaseClient.from("orders")
+      .select("id,total_kobo")
+      .eq("status", "paid")
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) return { data: null, error };
+    const page = data || [];
+    paidOrders.push(...page);
+    if (page.length < pageSize) return { data: paidOrders, error: null };
+  }
+}
+
 async function loadAnalytics() {
   const ordersQuery = ordersAnalyticsPaused
     ? Promise.resolve(null)
-    : supabaseClient.from("orders").select("total_kobo").eq("status", "paid");
+    : loadPaidOrderAnalyticsRows();
   const [vendorsRes, ordersRes, txRes, commRes, settingsRes, payoutRes] = await Promise.all([
     supabaseClient.from("vendor_profiles").select("id", { count: "exact", head: true }).eq("is_active", true),
     ordersQuery,
@@ -803,7 +819,7 @@ async function loadAnalytics() {
   );
   if (ordersPermissionDenied) {
     ordersAnalyticsPaused = true;
-    console.warn("Orders analytics polling paused after a permission-denied response.", ordersRes.error);
+    console.warn("Orders analytics reads paused after a permission-denied response.", ordersRes.error);
   }
 
   const errors = [vendorsRes, ordersRes, txRes, commRes, settingsRes, payoutRes]

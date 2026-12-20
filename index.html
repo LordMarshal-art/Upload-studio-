@@ -290,7 +290,7 @@ hr{border:0;border-top:1px solid var(--line);margin:25px 0}
       <div>
         <label for="digitalCover">Cover image</label>
         <input id="digitalCover" type="file" accept="image/jpeg,image/png,image/webp">
-        <small>JPG, PNG or WebP (stored privately in 485-previews).</small>
+        <small>JPG, PNG or WebP (stored privately in 485-artwork/covers).</small>
       </div>
       <div>
         <label for="digitalPreview">Audio preview</label>
@@ -322,6 +322,7 @@ hr{border:0;border-top:1px solid var(--line);margin:25px 0}
       <div>
         <label for="beatBpm">BPM</label>
         <input id="beatBpm" type="number" min="1" max="300" placeholder="Example: 105">
+        <button class="btn btn-secondary" type="button" id="generateBpmButton" disabled>Detect BPM from preview</button>
       </div>
       <div>
         <label for="beatKey">Musical key</label>
@@ -337,7 +338,9 @@ hr{border:0;border-top:1px solid var(--line);margin:25px 0}
           <option>G# minor</option><option>A minor</option><option>A# minor</option>
           <option>B minor</option>
         </select>
+        <button class="btn btn-secondary" type="button" id="generateKeyButton" disabled>Generate key</button>
       </div>
+      <div class="full"><small id="proGeneratorStatus" aria-live="polite">Checking Producer Pro access...</small></div>
       <div>
         <label for="beatGenre">Genre</label>
         <input id="beatGenre" placeholder="Example: Afrobeats, Trap, Amapiano">
@@ -464,6 +467,7 @@ const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_
 
 const DOWNLOAD_BUCKET = "485-downloads";
 const PREVIEW_BUCKET = "485-previews";
+const ARTWORK_BUCKET = "485-artwork";
 const BEAT_CATEGORY_SLUG = "beats-instrumentals";
 const PLATFORM_SETTINGS_ID = 1;
 
@@ -475,6 +479,13 @@ let activeFilter = "all";
 let actionInProgress = false;
 let sessionPromise = null;
 let sessionUserId = null;
+let ordersAnalyticsPaused = false;
+const failedCoverResolutions = new Set();
+const pendingCoverResolutions = new Map();
+let proGeneratorTools = null;
+let proGeneratorSubscription = null;
+let proGeneratorAccess = false;
+let proGeneratorHandlersBound = false;
 
 function showStatus(id, message, type = "info") {
   const el = document.getElementById(id);
@@ -633,9 +644,91 @@ function resetDashboard() {
   adminVerified = false;
   sessionUserId = null;
   sessionPromise = null;
+  ordersAnalyticsPaused = false;
   allProducts = [];
   document.getElementById("app").style.display = "none";
   document.getElementById("loginSection").style.display = "block";
+}
+
+async function syncStudioGeneratorControls() {
+  const bpmInput = document.getElementById("beatBpm");
+  const keyInput = document.getElementById("beatKey");
+  const bpmButton = document.getElementById("generateBpmButton");
+  const keyButton = document.getElementById("generateKeyButton");
+  const status = document.getElementById("proGeneratorStatus");
+  if (!bpmInput || !keyInput || !bpmButton || !keyButton || !status) return;
+
+  bpmButton.disabled = true;
+  keyButton.disabled = true;
+  status.textContent = "Checking Producer Pro access...";
+
+  try {
+    const [tools, subscriptionResult] = await Promise.all([
+      import("./lib/uploadStudioPro.js"),
+      supabaseClient.from("vendor_subscriptions")
+        .select("plan_id,status,current_period_end")
+        .eq("user_id", currentUser.id)
+        .maybeSingle()
+    ]);
+    if (subscriptionResult.error && !adminVerified) {
+      throw new Error("Could not verify Producer Pro access: " + subscriptionResult.error.message);
+    }
+    if (subscriptionResult.error) {
+      console.warn("Could not verify the administrator's Producer Pro subscription.", subscriptionResult.error);
+    }
+
+    proGeneratorTools = tools;
+    proGeneratorSubscription = subscriptionResult.data;
+    proGeneratorAccess = adminVerified || tools.hasActiveProSubscription(proGeneratorSubscription);
+    if (!proGeneratorHandlersBound) {
+      bpmButton.addEventListener("click", async () => {
+        if (!proGeneratorAccess) return;
+        const previewFile = selectedFile("beatPreview");
+        if (!previewFile) {
+          status.textContent = "Choose an audio preview before detecting BPM.";
+          return;
+        }
+        bpmButton.disabled = true;
+        try {
+          const bpm = await proGeneratorTools.detectBpmPro(
+            previewFile,
+            proGeneratorSubscription,
+            value("beatGenre") || "Afrobeats",
+            adminVerified
+          );
+          bpmInput.value = String(bpm);
+          status.textContent = "Detected " + bpm + " BPM.";
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          bpmButton.disabled = !proGeneratorAccess;
+        }
+      });
+      keyButton.addEventListener("click", () => {
+        if (!proGeneratorAccess) return;
+        try {
+          const generatedKey = proGeneratorTools.generateKeyPro(proGeneratorSubscription, true, adminVerified);
+          const inputKey = generatedKey.replace(/ min$/, " minor").replace(/ maj$/, "");
+          if (![...keyInput.options].some(option => option.value === inputKey)) {
+            throw new Error("The generated key is not available in the Musical key list.");
+          }
+          keyInput.value = inputKey;
+          status.textContent = "Generated key: " + generatedKey + ".";
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      });
+      proGeneratorHandlersBound = true;
+    }
+
+    bpmButton.disabled = !proGeneratorAccess;
+    keyButton.disabled = !proGeneratorAccess;
+    status.textContent = proGeneratorAccess
+      ? adminVerified ? "Administrator access enabled for BPM and key generators." : "Producer Pro is active."
+      : "Producer Pro required. Upgrade your subscription or sign in with administrator access.";
+  } catch (error) {
+    status.textContent = "BPM and key generators unavailable: " + error.message;
+  }
 }
 
 document.getElementById("loginForm").addEventListener("submit", async event => {
@@ -674,29 +767,62 @@ async function initialise() {
 }
 
 async function refreshAllStudioData() {
-  await Promise.all([loadProducts(), loadAnalytics(), loadVendorApplications(), loadPayoutRequests()]);
+  failedCoverResolutions.clear();
+  ordersAnalyticsPaused = false;
+  await Promise.all([
+  loadProducts(),
+  loadAnalytics(),
+  loadVendorApplications(),
+  loadPayoutRequests(),
+  syncStudioGeneratorControls()
+  ]);
 }
 document.getElementById("refreshAllBtn").addEventListener("click", refreshAllStudioData);
-document.getElementById("refreshProducts").addEventListener("click", loadProducts);
+document.getElementById("refreshProducts").addEventListener("click", () => {
+  failedCoverResolutions.clear();
+  loadProducts();
+});
 
 async function loadAnalytics() {
+  const ordersQuery = ordersAnalyticsPaused
+    ? Promise.resolve(null)
+    : supabaseClient.from("orders").select("total_kobo").eq("status", "paid");
   const [vendorsRes, ordersRes, txRes, commRes, settingsRes, payoutRes] = await Promise.all([
     supabaseClient.from("vendor_profiles").select("id", { count: "exact", head: true }).eq("is_active", true),
-    supabaseClient.from("orders").select("total_kobo").eq("status", "paid"),
+    ordersQuery,
     supabaseClient.from("payment_transactions").select("provider_reference,amount_kobo,status,created_at").order("created_at", { ascending: false }).limit(8),
     supabaseClient.from("commission_records").select("commission_kobo,vendor_kobo,status"),
     supabaseClient.from("platform_settings").select("commission_rate_bps").eq("id", PLATFORM_SETTINGS_ID).maybeSingle(),
     supabaseClient.from("payout_requests").select("amount_kobo").eq("status", "pending")
   ]);
 
-  const errors = [vendorsRes, ordersRes, txRes, commRes, settingsRes, payoutRes].filter(r => r.error).map(r => r.error.message);
-  if (errors.length) showStatus("uploadStatus", "Some analytics could not be loaded: " + errors[0], "error");
+  const ordersPermissionDenied = ordersRes?.error && (
+    Number(ordersRes.error.status || ordersRes.error.statusCode) === 403 ||
+    ordersRes.error.code === "42501" ||
+    /permission[\s-]+denied|forbidden/i.test(ordersRes.error.message || "")
+  );
+  if (ordersPermissionDenied) {
+    ordersAnalyticsPaused = true;
+    console.warn("Orders analytics polling paused after a permission-denied response.", ordersRes.error);
+  }
+
+  const errors = [vendorsRes, ordersRes, txRes, commRes, settingsRes, payoutRes]
+    .filter(r => r?.error)
+    .map(r => r.error.message);
+  if (errors.length) {
+    const pauseNotice = ordersPermissionDenied
+      ? "Orders analytics paused after a permission-denied response. "
+      : ordersAnalyticsPaused && !ordersRes ? "Orders analytics remain paused. " : "";
+    showStatus("uploadStatus", pauseNotice + "Some analytics could not be loaded: " + errors[0], "error");
+  }
 
   document.getElementById("vendorsCount").textContent = String(vendorsRes.count ?? 0);
 
-  const paidOrders = ordersRes.data || [];
-  document.getElementById("ordersCount").textContent = String(paidOrders.length);
-  document.getElementById("revenueAmount").textContent = formatMoney(paidOrders.reduce((s, o) => s + Number(o.total_kobo || 0), 0));
+  if (ordersRes && !ordersRes.error) {
+    const paidOrders = ordersRes.data || [];
+    document.getElementById("ordersCount").textContent = String(paidOrders.length);
+    document.getElementById("revenueAmount").textContent = formatMoney(paidOrders.reduce((s, o) => s + Number(o.total_kobo || 0), 0));
+  }
 
   const commissions = (commRes.data || []).filter(c => c.status !== "reversed");
   document.getElementById("commissionsAmount").textContent = formatMoney(commissions.reduce((s, c) => s + Number(c.commission_kobo || 0), 0));
@@ -788,7 +914,14 @@ async function uploadPrivateFile(bucket, path, file) {
     cacheControl: "3600", upsert: false, contentType: file.type || undefined
   });
   if (error) throw new Error("File upload failed (" + file.name + "): " + error.message);
+  if (!data?.path) throw new Error("File upload completed without a returned storage path (" + file.name + ").");
   return data.path;
+}
+
+async function uploadProductCover(file) {
+  if (!file) return null;
+  const path = "covers/" + crypto.randomUUID() + "-" + cleanPathName(file.name);
+  return uploadPrivateFile(ARTWORK_BUCKET, path, file);
 }
 
 async function uploadProductFile(bucket, productId, folder, file) {
@@ -816,15 +949,50 @@ async function cleanupUploads(pairs) {
 
 async function verifyPrivateObject(bucket, path) {
   if (!path || typeof path !== "string") return false;
-  const { data, error } = await supabaseClient.storage.from(bucket).createSignedUrl(path, 60);
+  const normalizedPath = normalizeStoragePath(path, bucket);
+  if (!normalizedPath || /^https?:\/\//i.test(normalizedPath)) return false;
+  const { data, error } = await supabaseClient.storage.from(bucket).createSignedUrl(normalizedPath, 60);
   return !error && !!data?.signedUrl;
 }
 
-async function getPreviewSignedUrl(path) {
-  if (!path) return null;
-  const { data, error } = await supabaseClient.storage.from(PREVIEW_BUCKET).createSignedUrl(path, 3600);
+function normalizeStoragePath(path, bucket) {
+  if (typeof path !== "string") return null;
+  let normalizedPath = path.trim();
+  if (!normalizedPath) return null;
+  if (/^https?:\/\//i.test(normalizedPath)) return normalizedPath;
+  normalizedPath = normalizedPath.replace(/^\/+/, "");
+  const bucketPrefixes = bucket === ARTWORK_BUCKET
+    ? [ARTWORK_BUCKET, PREVIEW_BUCKET]
+    : [bucket];
+  let strippedPrefix = true;
+  while (strippedPrefix) {
+    strippedPrefix = false;
+    for (const prefix of bucketPrefixes) {
+      if (normalizedPath.startsWith(prefix + "/")) {
+        normalizedPath = normalizedPath.slice(prefix.length + 1);
+        strippedPrefix = true;
+        break;
+      }
+    }
+  }
+  return normalizedPath || null;
+}
+
+function publicPreviewUrl(bucket, path) {
+  const normalizedPath = normalizeStoragePath(path, bucket);
+  if (!normalizedPath) return null;
+  if (/^https?:\/\//i.test(normalizedPath)) return normalizedPath;
+  const { data } = supabaseClient.storage.from(bucket).getPublicUrl(normalizedPath);
+  return data?.publicUrl || null;
+}
+
+async function signedAssetUrl(bucket, path, expiresIn = 3600) {
+  const normalizedPath = normalizeStoragePath(path, bucket);
+  if (!normalizedPath) return null;
+  if (/^https?:\/\//i.test(normalizedPath)) return normalizedPath;
+  const { data, error } = await supabaseClient.storage.from(bucket).createSignedUrl(normalizedPath, expiresIn);
   if (error) throw error;
-  return data?.signedUrl || null;
+  return data?.signedUrl || publicPreviewUrl(bucket, normalizedPath);
 }
 
 function setCoverPlaceholder(container, message) {
@@ -836,21 +1004,51 @@ function setCoverPlaceholder(container, message) {
   container.appendChild(placeholder);
 }
 
-async function loadCoverInto(container, path) {
+async function loadCoverInto(container, productId, path) {
   if (!container) return;
   if (!path) return setCoverPlaceholder(container, "No cover artwork");
   setCoverPlaceholder(container, "Loading artwork...");
+  const normalizedPath = normalizeStoragePath(path, ARTWORK_BUCKET);
+  const cacheKey = JSON.stringify([String(productId), normalizedPath]);
+  if (failedCoverResolutions.has(cacheKey)) {
+    return setCoverPlaceholder(container, "Cover unavailable");
+  }
+
   try {
-    const signedUrl = await getPreviewSignedUrl(path);
-    if (!signedUrl || !container.isConnected) return setCoverPlaceholder(container, "Cover unavailable");
+    let resolution = pendingCoverResolutions.get(cacheKey);
+    if (!resolution) {
+      resolution = signedAssetUrl(ARTWORK_BUCKET, normalizedPath)
+        .then(signedUrl => {
+          if (!signedUrl) throw new Error("No preview URL was returned.");
+          return signedUrl;
+        })
+        .finally(() => pendingCoverResolutions.delete(cacheKey));
+      pendingCoverResolutions.set(cacheKey, resolution);
+    }
+    const signedUrl = await resolution;
+    if (!container.isConnected) return setCoverPlaceholder(container, "Cover unavailable");
     const image = document.createElement("img");
     image.alt = "Product cover artwork";
     image.loading = "lazy";
-    image.addEventListener("error", () => setCoverPlaceholder(container, "Cover unavailable"), { once: true });
+    image.addEventListener("error", () => {
+      if (!failedCoverResolutions.has(cacheKey)) {
+        failedCoverResolutions.add(cacheKey);
+        console.warn("Cover preview unavailable.", {
+          bucket: ARTWORK_BUCKET,
+          path: normalizedPath,
+          error: new Error("The cover image could not be loaded.")
+        });
+      }
+      setCoverPlaceholder(container, "Cover unavailable");
+    }, { once: true });
     image.src = signedUrl;
     container.innerHTML = "";
     container.appendChild(image);
-  } catch {
+  } catch (error) {
+    if (!failedCoverResolutions.has(cacheKey)) {
+      failedCoverResolutions.add(cacheKey);
+      console.warn("Cover preview unavailable.", { bucket: ARTWORK_BUCKET, path: normalizedPath, error });
+    }
     setCoverPlaceholder(container, "Cover unavailable");
   }
 }
@@ -879,8 +1077,8 @@ document.getElementById("digitalForm").addEventListener("submit", async event =>
 
   try {
     showStatus("uploadStatus", "Uploading product files...", "info");
-    const coverPath = await uploadProductFile(PREVIEW_BUCKET, productId, "cover", cover);
-    if (coverPath) uploaded.push([PREVIEW_BUCKET, coverPath]);
+    const coverPath = await uploadProductCover(cover);
+    if (coverPath) uploaded.push([ARTWORK_BUCKET, coverPath]);
     const previewPath = await uploadProductFile(PREVIEW_BUCKET, productId, "preview", preview);
     if (previewPath) uploaded.push([PREVIEW_BUCKET, previewPath]);
     const downloadPath = await uploadProductFile(DOWNLOAD_BUCKET, productId, "downloads", download);
@@ -958,8 +1156,8 @@ document.getElementById("beatForm").addEventListener("submit", async event => {
 
   try {
     showStatus("uploadStatus", "Uploading beat files...", "info");
-    const coverPath = await uploadProductFile(PREVIEW_BUCKET, productId, "cover", cover);
-    if (coverPath) uploaded.push([PREVIEW_BUCKET, coverPath]);
+    const coverPath = await uploadProductCover(cover);
+    if (coverPath) uploaded.push([ARTWORK_BUCKET, coverPath]);
     const previewPath = await uploadProductFile(PREVIEW_BUCKET, productId, "preview", preview);
     if (previewPath) uploaded.push([PREVIEW_BUCKET, previewPath]);
 
@@ -1134,7 +1332,7 @@ function renderProducts() {
 
     card.append(cover, top, details);
     list.appendChild(card);
-    loadCoverInto(cover, product.cover_image_path);
+    loadCoverInto(cover, product.id, product.cover_image_path);
   });
 }
 
@@ -1240,7 +1438,7 @@ async function toggleReview(productId, card, button) {
 
     html += '<div class="product-actions" data-role="review-actions"></div>';
     panel.innerHTML = html;
-    loadCoverInto(panel.querySelector('[data-role="review-cover"]'), product.cover_image_path);
+    loadCoverInto(panel.querySelector('[data-role="review-cover"]'), product.id, product.cover_image_path);
 
     const actions = panel.querySelector('[data-role="review-actions"]');
 
@@ -1411,8 +1609,11 @@ async function deleteProduct(product, button) {
     if (!deleted) throw new Error("The product was not deleted. Check your permissions or foreign keys.");
 
     const downloads = [current.download_file_path, ...licenceFilePaths].filter(Boolean);
-    const previews = [current.cover_image_path, current.preview_audio_path].filter(Boolean);
+    const artworkPath = normalizeStoragePath(current.cover_image_path, ARTWORK_BUCKET);
+    const artwork = artworkPath && !/^https?:\/\//i.test(artworkPath) ? [artworkPath] : [];
+    const previews = [current.preview_audio_path].filter(Boolean);
     await removeUploadedFiles(DOWNLOAD_BUCKET, downloads);
+    await removeUploadedFiles(ARTWORK_BUCKET, artwork);
     await removeUploadedFiles(PREVIEW_BUCKET, previews);
 
     showStatus("uploadStatus", `Product "${current.title}" permanently deleted.`, "success");
